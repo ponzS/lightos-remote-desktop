@@ -73,6 +73,13 @@ pub struct ClipboardRevision {
 
 pub trait DesktopBackend: Send + Sync {
     fn kind(&self) -> BackendKind;
+    fn pen_supported(&self)->bool {false}
+    fn portal_monitors(&self) -> Option<(Vec<display_control::DisplayOutput>,String)> { None }
+    fn switch_monitor<'a>(&'a self, _name:&'a str) -> BoxFuture<'a,Result<()>> {
+        Box::pin(async {bail!("live monitor switching unavailable")})
+    }
+    #[cfg(target_os = "linux")]
+    fn accessibility_bus(&self) -> Option<&str> { None }
     #[cfg(target_os = "linux")]
     fn file_manager(&self) -> tokio::process::Command {
         crate::uploads::file_manager()
@@ -111,6 +118,9 @@ pub trait DesktopBackend: Send + Sync {
     }
     fn clipboard_revision(&self) -> BoxFuture<'_, Result<ClipboardRevision>> {
         Box::pin(async { bail!("clipboard change notifications unavailable") })
+    }
+    fn clipboard_files(&self) -> BoxFuture<'_, Result<Vec<std::path::PathBuf>>> {
+        Box::pin(async { Ok(Vec::new()) })
     }
     fn clipboard_html(&self) -> BoxFuture<'_, Result<Option<String>>> {
         Box::pin(async { Ok(None) })
@@ -506,6 +516,7 @@ impl PendingPointerMove {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum InputCommand {
+    Pen { sample:crate::pen::Sample },
     Move {
         x: f64,
         y: f64,
@@ -566,6 +577,7 @@ impl InputCommand {
     }
     pub fn validate(&self) -> Result<()> {
         match self {
+            Self::Pen {sample}=>sample.validate()?,
             Self::Move { x, y } => ensure!(
                 x.is_finite()
                     && y.is_finite()

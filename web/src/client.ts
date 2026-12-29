@@ -60,6 +60,27 @@ export function createClient(options: ClientOptions = {}) {
   const appleClipboard = /Mac|iPhone|iPad|iPod/.test(navigator.platform || navigator.userAgent);
   let ready = false;
   let desktopPaused = false;
+  let focusProbe = false, focusSequence = 0;
+  let focusTimer: ReturnType<typeof setTimeout> | undefined;
+  function setRemoteFocus(kind: "text" | "password" | "none", rect: unknown = null) {
+    clearTimeout(focusTimer);
+    ++focusSequence;
+    if (kind === "none" && !keyboardInput.dataset?.remoteFocus) return;
+    if (kind === "none") delete keyboardInput.dataset.remoteFocus;
+    else keyboardInput.dataset.remoteFocus = kind;
+    const bounds = Array.isArray(rect) && rect.length === 4 && rect.every(Number.isFinite) ? rect : null;
+    canvas.dispatchEvent(new CustomEvent("remote-text-focus", {bubbles:true, detail:{kind, rect:bounds}}));
+  }
+  function probeRemoteFocus() {
+    clearTimeout(focusTimer);
+    const id = ++focusSequence;
+    focusTimer = setTimeout(() => {
+      if (id === focusSequence && ready && !desktopPaused && lockScreenEpoch === null) {
+        send({type:"focus_probe", id});
+        focusTimer = setTimeout(() => setRemoteFocus("none"), 2000);
+      }
+    }, 60);
+  }
   let protectedDesktop = false;
   let windowsInputRestricted = false;
   let windowsConsent = false;
@@ -315,6 +336,7 @@ export function createClient(options: ClientOptions = {}) {
   let standbySupported = false;
   let pendingSelection: {source?: DisplaySource; standby: boolean} | undefined;
   let selectedOutput: string | null = null;
+  let portalMonitors = false, changingMonitor = false;
   let desktopChoices: DesktopChoice[] = [];
   let desktopOutputs: DesktopOutput[] = [];
   let nativeViewport = false;
@@ -543,6 +565,14 @@ export function createClient(options: ClientOptions = {}) {
       return;
     }
     if (ready && mode === desktopMode && output === selectedOutput && nextStandby === standby) return;
+    if (ready && portalMonitors && mode === "physical" && output) {
+      if (changingMonitor || !desktopOutputs.some(item => item.name === output)) return;
+      release();
+      setRemoteFocus("none");
+      changingMonitor = send({type:"portal_monitor", output});
+      updateControls();
+      return;
+    }
     pendingSelection = {source: powerChange === undefined ? mode : undefined, standby: nextStandby};
     standby = nextStandby;
     reopenDesktop(mode, output);
@@ -1235,7 +1265,7 @@ export function createClient(options: ClientOptions = {}) {
         ? (isAndroidPlatform() ? "Ctrl+Alt+Tab" : "Ctrl+Option+Tab") : undefined,
       requestSecurityOptions: ready && remoteWindows && lockScreenEpoch === null ? requestSecurityOptions : undefined,
       retainedFrame: retainedFrame && waitingForFrame, recovery, audioAvailable: audio.available && lockScreenEpoch === null, audioEnabled: audio.playing, resizeAvailable: resizeAvailable && lockScreenEpoch === null, desktopMode,
-      switchingDesktop: connection.switching, refreshingDesktops, virtualDisplayNotice, choices: desktopChoices, outputs: desktopOutputs });
+      switchingDesktop: connection.switching || changingMonitor, refreshingDesktops, virtualDisplayNotice, choices: desktopChoices, outputs: desktopOutputs });
     for (const id of controls) element(id).disabled = !ready || desktopPaused;
     for (const id of ["send-text", "clipboard-get", "clipboard-set", "paste-local"] as const) {
       element(id).disabled = !ready || clipboardLocked ||
@@ -1249,7 +1279,7 @@ export function createClient(options: ClientOptions = {}) {
     element("desktop-source").disabled = desktopChoices.length === 0;
     element("desktop-source").value = desktopMode;
     element("monitor-controls").hidden = desktopMode !== "physical" || desktopChoices.length === 0;
-    element("monitor-source").disabled = connection.switching || desktopOutputs.length === 0;
+    element("monitor-source").disabled = connection.switching || changingMonitor || desktopOutputs.length === 0;
     element("audio").disabled = !ready || desktopPaused || lockScreenEpoch !== null || !audio.available;
     const audioLabel = audio.canStop ? "关闭声音" : "开启声音";
     for (const attribute of ["aria-label", "title", "data-tip"]) element("audio").setAttribute(attribute, translate(audioLabel));
@@ -1262,9 +1292,11 @@ export function createClient(options: ClientOptions = {}) {
     // Keep the first frame visible while the host changes mode. Input in
     // the old coordinate space must never land on the new desktop, including
     // via SCTP, and must not be queued for replay. Releases still pass.
-    if ((desktopPaused || (waitingForFrame && canvas.inert) || adjustingDisplay()) &&
+    if ((changingMonitor || desktopPaused || (waitingForFrame && canvas.inert) || adjustingDisplay()) &&
         ["move", "button", "key", "chord", "scroll", "text", "lock_screen_text", "clipboard_get", "clipboard_set", "clipboard_paste_text", "clipboard_image_start", "clipboard_image_chunk", "clipboard_image_paste", "resize"].includes(String(command.type))) return false;
     if (lockScreenEpoch !== null && String(command.type).startsWith("clipboard_")) return false;
+    if (focusProbe && command.pressed === false && (command.type === "button" ||
+        (command.type === "key" && [15, 28, 1].includes(Number(command.code))))) probeRemoteFocus();
     if (strictDesktopEpoch && ["move", "button", "key", "chord", "scroll", "text", "lock_screen_text"].includes(String(command.type))) {
       if (desktopEpoch === null || canvas.hidden) return false;
       if (command.type === "lock_screen_text") command = {type:"text", text:command.text};
@@ -1304,7 +1336,13 @@ export function createClient(options: ClientOptions = {}) {
     pointer.reset();
   }
 
+  let unlockDialog:HTMLDialogElement|null=null;
   function resetSession() {
+    if (portalMonitors) selectedOutput = null;
+    portalMonitors = changingMonitor = false;
+    focusProbe = false;
+    setRemoteFocus("none");
+    unlockDialog?.remove();unlockDialog=null;
     securityOptionsSupported = false;
     virtualDisplaySocketSetup = false;
     virtualDisplayReply?.("failed");
@@ -1394,7 +1432,7 @@ export function createClient(options: ClientOptions = {}) {
         url.searchParams.set("initial_viewport", `${width}x${height}@${scale}`);
       }
     }
-    if (desktopMode === "physical" && selectedOutput) url.searchParams.set("output", selectedOutput);
+    if (desktopMode === "physical" && !portalMonitors && selectedOutput) url.searchParams.set("output", selectedOutput);
     if (desktopChoices.length) desktopStatus(`正在连接${desktopLabel()}，尚未确认${selectedOutput ? ` · ${selectedOutput}` : ""}。`);
     for (const stage of openingMarks) performance.clearMarks?.("desktop." + stage);
     openingMarks.clear();
@@ -1453,6 +1491,49 @@ export function createClient(options: ClientOptions = {}) {
     let value;
     try { value = JSON.parse(raw); } catch { message("Invalid server JSON."); return; }
     if (!value || typeof value !== "object") return;
+    if(value.type==="gnome_unlock" && !ready && connection.socket) {
+      const socket=connection.socket;
+      if(!window.isSecureContext || !socket.url.startsWith("wss:")){
+        connection.stop();socket.close();
+        message("Use HTTPS to unlock the GNOME desktop.");
+        return;
+      }
+      connection.initializing=true;
+      authorizationPending=true;
+      discardPicture();
+      preview.invalidate(false);
+      unlockDialog?.remove();
+      const dialog=document.createElement("dialog");
+      unlockDialog=dialog;
+      dialog.className="gnome-unlock";
+      const form=document.createElement("form");
+      const title=document.createElement("strong");
+      title.textContent=translate(value.retry?"Unlock failed. Try again.":"Unlock GNOME desktop");
+      const password=document.createElement("input");
+      password.type="password";
+      password.required=true;
+      password.maxLength=512;
+      password.autocomplete="off";
+      password.placeholder=translate("Remote computer password");
+      password.setAttribute("aria-label",password.placeholder);
+      const actions=document.createElement("div");
+      const cancel=document.createElement("button");
+      cancel.type="button";cancel.textContent=translate("Cancel");
+      const submit=document.createElement("button");
+      submit.type="submit";submit.textContent=translate("Unlock");
+      const abort=()=>{password.value="";dialog.remove();if(socket===connection.socket)disconnect();};
+      cancel.onclick=abort;dialog.oncancel=abort;
+      form.onsubmit=event=>{
+        event.preventDefault();
+        if(socket!==connection.socket||socket.readyState!==WebSocket.OPEN)return;
+        const bytes=new TextEncoder().encode(password.value);
+        password.value="";
+        try{socket.send(bytes);}finally{bytes.fill(0);dialog.remove();unlockDialog=null;}
+      };
+      actions.append(cancel,submit);form.append(title,password,actions);dialog.append(form);
+      document.body.append(dialog);dialog.showModal();password.focus();
+      return;
+    }
     if (value.type === "virtual_display_setup") {
       virtualDisplayReply?.(value.accepted === true ? "accepted" : value.needs_access === true ? "needs_access" : "failed");
       return;
@@ -1476,6 +1557,18 @@ export function createClient(options: ClientOptions = {}) {
         virtualReplacementRetries++;
         reopenDesktop("virtual");
       }
+      return;
+    }
+    if (value.type === "portal_monitor" && portalMonitors && changingMonitor) {
+      changingMonitor = false;
+      selectedOutput = value.output;
+      if (value.selected) {
+        waitingForFrame = true;
+        canvas.inert = true;
+        preview.invalidate(false);
+      } else message("Monitor disconnected. Select an available display.");
+      populateDesktops({desktops:desktopChoices,outputs:value.outputs,reason:discoveryReason});
+      updateControls();
       return;
     }
     if (value.type === "output_removed" && desktopMode === "physical" && !connection.switching) {
@@ -1518,7 +1611,12 @@ export function createClient(options: ClientOptions = {}) {
       // Portal consent and first-frame capture have a bounded server deadline.
       // A broken initialization must not automatically reopen consent.
       connection.armReadinessTimeout(connection.socket, 60000);
+    } else if (value.type === "text_focus") {
+      if (focusProbe && ready && value.id === focusSequence && lockScreenEpoch === null && !desktopPaused)
+        setRemoteFocus(value.kind === "password" || value.kind === "text" ? value.kind : "none", value.rect);
     } else if (value.type === "ready") {
+      portalMonitors = value.portal_monitors === true;
+      focusProbe = value.focus_probe === true;
       // A proxy or an older host may have discarded a source request. Do not
       // display or control the physical screen under a virtual desktop label.
       if ((desktopMode === "virtual" && (pendingSelection?.source ?? preferredSource) === "virtual" && value.desktop !== "virtual") ||
@@ -1722,6 +1820,7 @@ export function createClient(options: ClientOptions = {}) {
       lockScreenEpoch = nextLockScreen;
       const nextDesktop = value.available ? lockEpoch(value.desktop_epoch) : null;
       const desktopChanged = strictDesktopEpoch && desktopEpoch !== nextDesktop;
+      if (desktopChanged || lockChanged || desktopPaused) setRemoteFocus("none");
       if (desktopChanged) desktopEpoch = nextDesktop;
       if (desktopChanged || (lockChanged && (wasConsent || windowsConsent))) {
         discardPicture();

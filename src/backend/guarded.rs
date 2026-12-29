@@ -1,4 +1,5 @@
 //! Track the exact physical login and let native backends reach its lock screen.
+pub(crate) mod unlock;
 use super::{BackendKind, DesktopBackend, Frame, InputCommand, InputGuard};
 use anyhow::{Context, Result, bail, ensure};
 use display_control::SessionTarget;
@@ -407,6 +408,7 @@ fn supports_lock_screen(backend: BackendKind) -> bool {
 }
 
 pub struct GuardedBackend {
+    bus: Option<String>,
     inner: Arc<dyn DesktopBackend>,
     frames: watch::Receiver<Option<Arc<Frame>>>,
     input: mpsc::Sender<InputCommand>,
@@ -466,6 +468,11 @@ fn attach_with_source(
     source: LockSource,
     allow_lock_screen: bool,
 ) -> Result<Arc<dyn DesktopBackend>> {
+    let bus = match &source {
+        LockSource::Discover(target) => target.bus_address.clone(),
+        #[cfg(test)]
+        LockSource::Known(_) => None,
+    };
     let (frames_tx, frames) = watch::channel(None);
     let (input, mut commands) = mpsc::channel::<InputCommand>(128);
     let (access_tx, access) = watch::channel(Access::Blocked);
@@ -583,6 +590,7 @@ fn attach_with_source(
     })?;
     match ready_rx.recv_timeout(Duration::from_secs(4)) {
         Ok(Ok(())) => Ok(Arc::new(GuardedBackend {
+            bus,
             inner,
             frames,
             input,
@@ -632,6 +640,22 @@ fn unwrapped_release(command: InputCommand) -> InputCommand {
     }
 }
 impl DesktopBackend for GuardedBackend {
+    fn portal_monitors(&self) -> Option<(Vec<display_control::DisplayOutput>,String)> {
+        self.inner.portal_monitors()
+    }
+    fn switch_monitor<'a>(&'a self, name:&'a str)->BoxFuture<'a,Result<()>> {
+        Box::pin(async move {
+            let generation=self.generation.load(Ordering::Acquire);
+            ensure!(!self.clipboard_blocked(), "desktop locked or unavailable");
+            tokio::select! {
+                result=self.inner.switch_monitor(name)=>result?,
+                _=self.wait_for_lock(generation)=>bail!("desktop locked during monitor switch"),
+            }
+            ensure!(self.generation.load(Ordering::Acquire)==generation && !self.clipboard_blocked(), "desktop changed");
+            Ok(())
+        })
+    }
+    fn accessibility_bus(&self) -> Option<&str> { self.bus.as_deref() }
     fn clipboard_text_input(&self) -> bool {
         self.inner.clipboard_text_input()
     }
@@ -691,6 +715,21 @@ impl DesktopBackend for GuardedBackend {
     }
     fn file_manager(&self) -> tokio::process::Command {
         self.inner.file_manager()
+    }
+    fn clipboard_files(&self) -> BoxFuture<'_, Result<Vec<std::path::PathBuf>>> {
+        Box::pin(async {
+            let generation = self.generation.load(Ordering::Acquire);
+            ensure!(!self.clipboard_blocked(), "desktop locked");
+            let files = tokio::select! {
+                result=self.inner.clipboard_files()=>result?,
+                _=self.wait_for_lock(generation)=>bail!("desktop locked"),
+            };
+            ensure!(
+                self.generation.load(Ordering::Acquire) == generation && !self.clipboard_blocked(),
+                "desktop changed"
+            );
+            Ok(files)
+        })
     }
     fn clipboard_html(&self) -> BoxFuture<'_, Result<Option<String>>> {
         Box::pin(async {

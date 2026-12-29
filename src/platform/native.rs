@@ -591,6 +591,7 @@ impl NativeBackend {
     }
 }
 impl DesktopBackend for NativeBackend {
+    fn pen_supported(&self)->bool {crate::pen::supported()}
     fn paste_keycodes(&self, shift: bool) -> Vec<u32> {
         let modifier = if cfg!(target_os = "macos") { 125 } else { 29 };
         if shift {
@@ -760,6 +761,20 @@ impl DesktopBackend for NativeBackend {
                 epoch: self.privacy_epoch(),
                 serial,
             })
+        })
+    }
+    fn clipboard_files(&self) -> BoxFuture<'_, Result<Vec<std::path::PathBuf>>> {
+        Box::pin(async move {
+            self.clipboard_ready()?;
+            let files = tokio::task::spawn_blocking(|| -> Result<_> {
+                Ok(arboard::Clipboard::new()?
+                    .get()
+                    .file_list()
+                    .unwrap_or_default())
+            })
+            .await??;
+            self.clipboard_ready()?;
+            Ok(files)
         })
     }
     fn clipboard_html(&self) -> BoxFuture<'_, Result<Option<String>>> {
@@ -1729,6 +1744,7 @@ fn run_input(
             {
                 continue;
             }
+            if matches!(command,InputCommand::Pen{..}) && surface!=Some(NativeSurface::Desktop) {continue;}
             if let Err(error) = validate_command(&command) {
                 tracing::debug!(%error, "unsupported native input ignored");
                 continue;
@@ -1880,6 +1896,7 @@ fn run_input(
 
 #[derive(Default)]
 pub(super) struct Held {
+    pen: crate::pen::Device,
     keys: BTreeSet<u16>,
     #[cfg(target_os = "macos")]
     caps_press: Option<(Instant, bool)>,
@@ -1954,7 +1971,7 @@ impl Held {
         }
         self.scroll_x = 0.0;
         self.scroll_y = 0.0;
-        let mut result = Ok(());
+        let mut result = self.pen.release();
         for code in std::mem::take(&mut self.keys) {
             if let Err(error) = enigo.raw(code, Direction::Release) {
                 result = Err(error.into());
@@ -1979,6 +1996,10 @@ impl Held {
             return Ok(());
         }
         match command {
+            InputCommand::Pen {sample}=>{
+                let scale=if cfg!(target_os="macos"){output.scale}else{1.};
+                self.pen.apply(sample,(output.x,output.y),(f64::from(output.width)/scale,f64::from(output.height)/scale))?;
+            }
             InputCommand::Move { x, y } => {
                 #[cfg(target_os = "macos")]
                 let scale = output.scale;

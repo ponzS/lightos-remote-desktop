@@ -127,6 +127,13 @@ async fn announce(
         "outputs": state.outputs,
         "output": state.output
     });
+    if let Some((outputs,active))=state.backend.portal_monitors() {
+        manifest["portal_monitors"]=json!(true);
+        manifest["outputs"]=json!(outputs);
+        manifest["output"]=json!(active);
+    }
+    manifest["pen_input"]=json!(extras && state.backend.pen_supported());
+    manifest["focus_probe"] = json!(extras);
     manifest["video_transport"] = json!(transport);
     manifest["stream_strategies_v2"] = json!(true);
     manifest["standby"] = state.standby.into();
@@ -243,6 +250,7 @@ pub(super) async fn stream_connection(
         codec_capabilities,
     );
     let stream = Stream {
+        focus: crate::focus::service(state.backend.clone()),
         state: &state,
         connection_id,
         connection_started,
@@ -279,6 +287,7 @@ pub(super) async fn stream_connection(
 }
 
 struct Stream<'a> {
+    focus: (watch::Sender<u64>,watch::Receiver<crate::focus::Response>),
     state: &'a AppState,
     connection_id: u64,
     connection_started: Instant,
@@ -313,11 +322,24 @@ impl Stream<'_> {
                     self.video.signal(writer, id, &value).await?;
                     return Ok(None);
                 }
+                Some("focus_probe") => {
+                    self.focus.0.send_replace(id);
+                    return Ok(None);
+                }
                 Some("ping") => return Ok(Some(self.video.metrics(id, &value))),
                 _ => {}
             }
         }
         match kind {
+            Some("portal_monitor")=>{
+                let backend=&self.state.backend;
+                let name=value["output"].as_str().unwrap_or_default();
+                let valid=backend.portal_monitors().is_some_and(|(choices,_)|choices.iter().any(|item|item.name==name));
+                let selected=valid && backend.switch_monitor(name).await.is_ok();
+                if selected { self.video.invalidate(); }
+                let (outputs,active)=backend.portal_monitors().unwrap_or_default();
+                Ok(Some(text(json!({"type":"portal_monitor","selected":selected,"output":active,"outputs":outputs}))))
+            }
             Some("virtual_display_setup") => Ok(Some(text(value))),
             Some("video_scale") => Ok(self
                 .video
@@ -355,6 +377,13 @@ impl Stream<'_> {
         loop {
             let gate = self.video.schedule(writer).await?;
             let outgoing = tokio::select! {
+                Ok(())=self.focus.1.changed()=>{
+                    let (id,epoch,focus)=&*self.focus.1.borrow_and_update();
+                    if *epoch!=self.state.backend.privacy_epoch() || !crate::focus::allowed(&*self.state.backend) { continue; }
+                    let kind=match focus.kind {2=>"password",1=>"text",_=>"none"};
+                    let rect=(focus.rect[2]>0 && focus.rect[3]>0).then_some(focus.rect);
+                    Some(text(json!({"type":"text_focus","id":id,"kind":kind,"rect":rect})))
+                }
                 choices=&mut self.menu, if self.menu_pending=>{
                     self.menu_pending=false;
                     let Ok(items)=choices else{continue};

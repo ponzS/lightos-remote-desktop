@@ -3,6 +3,7 @@ import { initReactI18next } from "react-i18next";
 import { languageKey, languages, readPreference, resolveLanguage } from "./preferences";
 
 const en = {
+  downloadFiles:"Files copied on the remote desktop", download:"Download", cancelDownload:"Cancel download", downloadFailed:"Download failed. Copy the files again and retry.",
   activateIME: "Tap to open the system keyboard", shortcutSettings:"Customize shortcuts", addShortcut:"Add shortcut", editShortcut:"Edit shortcut",
   save:"Save", back:"Back", modifiers:"Modifiers", keyLabel:"Button label", deleteShortcut:"Delete shortcut", duplicateShortcut:"This shortcut or label is already in use.",
   resetShortcuts:"Restore defaults", confirmReset:"Confirm reset", moveUp:"Move {{name}} up", moveDown:"Move {{name}} down",
@@ -100,6 +101,7 @@ const en = {
   touchHelp: "Tap to click, drag with one finger, hold to right-click, and scroll with two fingers. Use the leftmost keyboard button to show or hide the keyboard. Highlighted modifiers apply to the next key.",
 };
 const zh: Record<keyof typeof en, string> = {
+  downloadFiles:"远端已复制文件", download:"下载", cancelDownload:"取消下载", downloadFailed:"下载失败，请重新复制文件后再试。",
   activateIME:"轻点唤起系统键盘", shortcutSettings:"快捷键设置", addShortcut:"添加快捷键", editShortcut:"编辑快捷键",
   save:"保存", back:"返回", modifiers:"修饰键", keyLabel:"按键名称", deleteShortcut:"删除快捷键", duplicateShortcut:"快捷键或名称已存在",
   resetShortcuts:"恢复默认快捷键", confirmReset:"确认恢复", moveUp:"上移 {{name}}", moveDown:"下移 {{name}}",
@@ -197,6 +199,10 @@ const zh: Record<keyof typeof en, string> = {
 };
 
 const clientPairs: [string, string][] = [
+  ["GNOME unlock failed. Unlock locally or retry later.", "GNOME 解锁失败，请在本机解锁或稍后重试。"],
+  ["Use HTTPS to unlock the GNOME desktop.", "请通过 HTTPS 连接后解锁 GNOME 桌面。"],
+  ["Unlock failed. Try again.", "解锁失败，请重试。"], ["Unlock GNOME desktop", "解锁 GNOME 桌面"],
+  ["Remote computer password", "被控电脑登录密码"], ["Unlock", "解锁"], ["Cancel","取消"],
   ["WebRTC video is unavailable. Retry or change the video transport in settings.", "WebRTC 画面连接失败。请重试，或在设置中更改画面传输方式。"],
   ["Windows policy does not allow remote Ctrl+Alt+Del.", "Windows 系统策略不允许远程发送 Ctrl+Alt+Del。"],
   ["Enable or update lock screen access on this PC first.", "请先在被控电脑上启用或更新锁屏访问服务。"],
